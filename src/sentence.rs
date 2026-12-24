@@ -283,7 +283,7 @@ fn ends_with_dangling_period(text: &str) -> bool {
         .last()
         .unwrap_or("")
         .trim_matches(|c: char| !c.is_alphabetic())
-        .to_ascii_lowercase();
+        .to_lowercase();
     matches!(
         last_word.as_str(),
         "a" | "an"
@@ -339,6 +339,26 @@ fn ends_with_dangling_period(text: &str) -> bool {
             | "zu"
             | "auf"
             | "bei"
+            | "och"
+            | "eller"
+            | "att"
+            | "för"
+            | "med"
+            | "till"
+            | "på"
+            | "av"
+            | "från"
+            | "om"
+            | "en"
+            | "ett"
+            | "det"
+            | "är"
+            | "var"
+            | "har"
+            | "hade"
+            | "kan"
+            | "ska"
+            | "skulle"
     )
 }
 
@@ -407,6 +427,12 @@ fn is_abbreviation(prefix_with_dot: &str) -> bool {
             | "u.s.a."
             | "a.m."
             | "p.m."
+            | "t.ex."
+            | "bl.a."
+            | "dvs."
+            | "osv."
+            | "m.fl."
+            | "s.k."
     ) {
         return true;
     }
@@ -663,5 +689,14 @@ mod tests {
         let r2 = acc.push_fragment(2450, 3600, "higher prices.", "en");
         assert_eq!(r2.len(), 1);
         assert_eq!(r2[0].text, "are all pushing for higher prices.");
+    }
+
+    #[test]
+    fn holds_swedish_dangling_words_and_abbreviations() {
+        let mut acc = SentenceAccumulator::for_delay_ms(7000);
+        assert!(acc.push_fragment(1000, 2200, "Det gäller t.ex. för.", "sv").is_empty());
+        let r = acc.push_fragment(2250, 3500, "svenska undertexter.", "sv");
+        assert_eq!(r.len(), 1);
+        assert_eq!(r[0].text, "Det gäller t.ex. för svenska undertexter.");
     }
 }

@@ -582,6 +582,21 @@ mod tests {
     #[test]
     fn language_packing_eng() {
         assert_eq!(pack_iso639_language("eng"), 0x15C7);
+        assert_eq!(pack_iso639_language("swe"), 0x4EE5);
+    }
+
+    #[test]
+    fn tx3g_fragment_preserves_swedish_utf8() {
+        let text = "Åäö — Hej världen!";
+        let cue = SubtitleCue {
+            start_ms: 500,
+            duration_ms: 1200,
+            text: text.into(),
+        };
+        let mut cursor = 0u64;
+        let frag = build_tx3g_subtitle_fragment(3, 1, &cue, &mut cursor);
+        let boxes = iter_child_boxes(&frag);
+        assert!(boxes[1].1.windows(text.len()).any(|w| w == text.as_bytes()));
     }
 
     #[test]

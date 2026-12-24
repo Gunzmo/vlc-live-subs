@@ -86,12 +86,12 @@ struct Cli {
     #[arg(long, default_value = "small")]
     model: String,
 
-    /// Default source audio language hint (e.g. auto, en, de, it, tr, es, ja)
+    /// Default source audio language hint (e.g. auto, en, de, it, tr, es, sv, ja)
     #[arg(long, default_value = "auto")]
     whisper_lang: String,
 
-    /// Comma-separated subtitle tracks injected into VLC's Subtitles menu (e.g. "orig,en,tr,es")
-    #[arg(long, default_value = "orig,en,tr,es")]
+    /// Comma-separated subtitle tracks injected into VLC's Subtitles menu (e.g. "orig,en,tr,sv")
+    #[arg(long, default_value = "orig,en,tr,sv")]
     langs: String,
 
     /// Optional single target translation language override (backward-compatible alias for --langs)
@@ -568,7 +568,7 @@ async fn main() -> Result<()> {
     // In direct CLI mode (not `--service`), pre-warm models eagerly for instant first stream;
     // in `--service` mode, stay at ~5 MB RAM & 0 MB GPU until VLC actually opens a stream!
     if !cli.service {
-        let want_whisper_gpu = gpu_shared_by_whisper_and_llm() || default_translator_kind != "llm";
+        let want_whisper_gpu = whisper_can_share_gpu_with_llm() || default_translator_kind != "llm";
         let _ = asr.get_or_load(want_whisper_gpu, 0).await?;
         if default_tracks.iter().any(|t| t.target_lang.is_some()) {
             if default_translator_kind == "llm" {
@@ -762,13 +762,12 @@ async fn resolve_ffmpeg_for_stream(state: &AppState) -> Result<String> {
     Ok(resolved)
 }
 
-/// Whether Whisper may stay on the GPU while the `wgpu` LLM uses it too. On Apple Silicon the GPU
-/// shares the machine's memory and Metal runs both side by side, so Whisper keeps its GPU speed
-/// (several times faster than the CPU) instead of being moved to 4 CPU threads, which cannot keep
-/// up with live speech. Elsewhere a discrete GPU's own memory may not hold both, so Whisper still
-/// moves to the CPU while an LLM is loaded.
-fn gpu_shared_by_whisper_and_llm() -> bool {
+/// Whether Whisper may share the GPU with the `wgpu` LLM. Apple Silicon shares system memory;
+/// Linux ROCm builds can use the same AMD adapter from HIP and wgpu without disabling ASR GPU
+/// acceleration. Other discrete-GPU builds retain exclusive GPU ownership to avoid VRAM pressure.
+fn whisper_can_share_gpu_with_llm() -> bool {
     cfg!(all(target_os = "macos", target_arch = "aarch64"))
+        || cfg!(all(target_os = "linux", feature = "rocm"))
 }
 
 async fn load_ai_bundle_for_stream(
@@ -780,13 +779,13 @@ async fn load_ai_bundle_for_stream(
 ) -> Result<LoadedAiBundle> {
     let _one_at_a_time = state.load_lock.clone().lock_owned().await;
     // Dynamic Single-GPU-Owner switching:
-    // - When LLM is requested, Whisper runs on CPU (`want_whisper_gpu = false`) so `wgpu` owns GPU exclusively.
+    // - When LLM is requested, Whisper runs on CPU unless this platform's backend supports sharing.
     // - When NLLB is requested (and no other stream is active), unload any idle GPU LLM first so Whisper can use GPU!
     if !use_llm && state.llm_translator.is_loaded() && active_before_start == 0 {
         state.llm_translator.unload().await;
     }
     let want_whisper_gpu =
-        gpu_shared_by_whisper_and_llm() || (!use_llm && !state.llm_translator.is_loaded());
+        whisper_can_share_gpu_with_llm() || (!use_llm && !state.llm_translator.is_loaded());
     let (transcriber, vad_path, _) = state
         .asr
         .get_or_load(want_whisper_gpu, active_before_start)
@@ -794,7 +793,7 @@ async fn load_ai_bundle_for_stream(
 
     let translator: Option<Arc<dyn SubtitleTranslator>> = if needs_translator {
         if use_llm {
-            if state.asr.uses_gpu() && !gpu_shared_by_whisper_and_llm() {
+            if state.asr.uses_gpu() && !whisper_can_share_gpu_with_llm() {
                 anyhow::bail!(
                     "refusing to activate GPU LLM while Whisper currently owns the GPU; stop the active stream first"
                 );
@@ -1433,5 +1432,23 @@ mod tests {
         assert_eq!(tracks[2].name, "Live AI (Turkish)");
         assert_eq!(tracks[3].iso639_2, "spa");
         assert_eq!(tracks[3].name, "Live AI (Spanish)");
+
+        let sv_tracks = parse_subtitle_tracks("orig, sv, swedish, swe", Some("sv"));
+        assert_eq!(sv_tracks.len(), 2);
+        assert_eq!(sv_tracks[0].target_lang, None);
+        assert_eq!(sv_tracks[0].iso639_2, "swe");
+        assert_eq!(sv_tracks[0].name, "Live AI (Original - Swedish)");
+        assert_eq!(sv_tracks[1].target_lang.as_deref(), Some("sv"));
+        assert_eq!(sv_tracks[1].iso639_2, "swe");
+        assert_eq!(sv_tracks[1].name, "Live AI (Swedish)");
+    }
+
+    #[test]
+    fn rocm_build_can_share_gpu_between_whisper_and_wgpu_llm() {
+        if cfg!(all(target_os = "linux", feature = "rocm")) {
+            assert!(whisper_can_share_gpu_with_llm());
+        } else if !cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+            assert!(!whisper_can_share_gpu_with_llm());
+        }
     }
 }

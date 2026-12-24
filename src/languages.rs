@@ -135,7 +135,13 @@ mod tests {
         assert_eq!(to_nllb_code("it").as_deref(), Some("ita_Latn"));
         assert_eq!(to_nllb_code("tr").as_deref(), Some("tur_Latn"));
         assert_eq!(to_nllb_code("eus_Latn").as_deref(), Some("eus_Latn"));
+        assert_eq!(to_nllb_code("sv").as_deref(), Some("swe_Latn"));
+        assert_eq!(to_nllb_code("swedish").as_deref(), Some("swe_Latn"));
+        assert_eq!(to_whisper_code("sv").as_deref(), Some("sv"));
+        assert_eq!(to_whisper_code("swedish").as_deref(), Some("sv"));
+        assert_eq!(display_name("sv"), "Swedish");
         assert_eq!(to_iso639_2("tr"), "tur");
         assert_eq!(to_iso639_2("es"), "spa");
+        assert_eq!(to_iso639_2("sv"), "swe");
     }
 }

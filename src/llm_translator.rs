@@ -629,7 +629,9 @@ fn needs_retry(line: &str, source: &str) -> bool {
     // A copy of a sentence with real words in it (not "OK.", names, scores or numbers, which
     // legitimately stay the same in every language).
     let letters = source.chars().filter(|c| c.is_alphabetic()).count();
-    letters >= 12 && !mostly_names_or_numbers(source) && line.eq_ignore_ascii_case(source.trim())
+    letters >= 12
+        && !mostly_names_or_numbers(source)
+        && line.to_lowercase() == source.trim().to_lowercase()
 }
 
 /// "Manchester United vs Liverpool", "NASA 2027": most words capitalised or numeric.
@@ -691,7 +693,7 @@ fn clean_single_line(raw: &str) -> String {
 fn strip_wrapping_quotes(s: &str) -> &str {
     let s = s.trim();
     // Curly quotes are 3 bytes in UTF-8: strip by character, never by byte index.
-    for (open, close) in [('"', '"'), ('“', '”'), ('«', '»'), ('„', '“')] {
+    for (open, close) in [('"', '"'), ('“', '”'), ('”', '”'), ('«', '»'), ('„', '“')] {
         if let Some(inner) = s.strip_prefix(open).and_then(|r| r.strip_suffix(close)) {
             return inner.trim();
         }
@@ -736,13 +738,13 @@ mod tests {
         let targets = vec![
             ("TR".to_string(), "Turkish".to_string()),
             ("ES".to_string(), "Spanish".to_string()),
-            ("DE".to_string(), "German".to_string()),
+            ("SV".to_string(), "Swedish".to_string()),
         ];
-        let raw = "TR: Alman malı.\n- **ES**: \"Hecho en Alemania.\"\nDE: Hergestellt in Deutschland.";
+        let raw = "TR: Alman malı.\n- **ES**: \"Hecho en Alemania.\"\nSV: ”Tillverkad i Tyskland.”";
         let parsed = parse_multilang_output(raw, &targets);
         assert_eq!(parsed[0], "Alman malı.");
         assert_eq!(parsed[1], "Hecho en Alemania.");
-        assert_eq!(parsed[2], "Hergestellt in Deutschland.");
+        assert_eq!(parsed[2], "Tillverkad i Tyskland.");
     }
 }
 

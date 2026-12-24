@@ -161,6 +161,28 @@ const AUDIO_RESUME_BACKLOG_MS: u64 = 3_000;
 /// 16 kHz mono f32 audio.
 const AUDIO_BYTES_PER_MS: u64 = 16 * 4;
 
+#[derive(Default)]
+struct PipelineCursors {
+    demux_cursor_ms: std::sync::atomic::AtomicU64,
+    last_transcribed_pts_ms: std::sync::atomic::AtomicU64,
+    rendered_cue_pts_ms: std::sync::atomic::AtomicU64,
+    synthetic_audio: std::sync::atomic::AtomicBool,
+}
+
+impl PipelineCursors {
+    fn record_transcribed(&self, start_ms: u64, duration_ms: u64) {
+        if !self
+            .synthetic_audio
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            self.last_transcribed_pts_ms.fetch_max(
+                start_ms.saturating_add(duration_ms),
+                std::sync::atomic::Ordering::Relaxed,
+            );
+        }
+    }
+}
+
 /// ffmpeg's PCM audio, read continuously by its own task into a queue so ffmpeg is never held
 /// back by speech recognition. `read` hands the queued audio out like the socket would.
 struct AudioFeed {
@@ -172,9 +194,14 @@ struct AudioFeed {
     _reader: Option<AbortOnDrop>,
     /// Video files only: the file's own audio, read straight from a separate ffmpeg that decodes
     /// at full speed, and the media time the video has reached.
-    file: Option<(tokio::net::TcpStream, Arc<std::sync::atomic::AtomicU64>)>,
+    file: Option<(
+        tokio::net::TcpStream,
+        Arc<std::sync::atomic::AtomicU64>,
+        Arc<PipelineCursors>,
+    )>,
     /// Bytes handed out so far (file mode): the audio position on the file's timeline.
     delivered: u64,
+    last_skip_started: Option<std::time::Instant>,
 }
 
 /// Video files: a subtitle is shown only if it is ready before the picture is this far into it.
@@ -191,6 +218,7 @@ const FILE_MIN_LEAD_MS: u64 = 3_000;
 /// ...and when it falls behind, it jumps to this far ahead of the picture and carries on from
 /// there, so subtitles return already in sync instead of trailing the speaker.
 const FILE_JUMP_LEAD_MS: u64 = 6_000;
+const FILE_SKIP_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(1);
 /// ...but no further ahead than this: Whisper and the translator share the GPU, and a Whisper
 /// racing through the whole file would starve the translation of the very sentences due next.
 const FILE_MAX_LEAD_MS: u64 = 20_000;
@@ -224,12 +252,17 @@ impl AudioFeed {
             _reader: Some(AbortOnDrop(reader)),
             file: None,
             delivered: 0,
+            last_skip_started: None,
         }
     }
 
     /// Video files: the audio comes from its own ffmpeg decoding the file faster than real time,
     /// so it is read on demand (ffmpeg simply waits) and kept a few seconds ahead of `playback_ms`.
-    fn for_file(socket: tokio::net::TcpStream, playback_ms: Arc<std::sync::atomic::AtomicU64>) -> Self {
+    fn for_file(
+        socket: tokio::net::TcpStream,
+        playback_ms: Arc<std::sync::atomic::AtomicU64>,
+        cursors: Arc<PipelineCursors>,
+    ) -> Self {
         let (_tx, rx) = tokio::sync::mpsc::unbounded_channel();
         Self {
             rx,
@@ -238,14 +271,15 @@ impl AudioFeed {
             pos: 0,
             skipping: false,
             _reader: None,
-            file: Some((socket, playback_ms)),
+            file: Some((socket, playback_ms, cursors)),
             delivered: 0,
+            last_skip_started: None,
         }
     }
 
     async fn read_file(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
         use std::sync::atomic::Ordering;
-        let Some((socket, playback)) = self.file.as_mut() else {
+        let Some((socket, playback, cursors)) = self.file.as_mut() else {
             return Ok(0);
         };
         // Far enough ahead of the picture: wait (ffmpeg simply pauses) and leave the GPU to the
@@ -254,15 +288,47 @@ impl AudioFeed {
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         }
         let n = socket.read(out).await?;
-        let audio_ms = self.delivered / AUDIO_BYTES_PER_MS;
-        let playback_ms = playback.load(Ordering::Relaxed);
+        if n == 0 {
+            return Ok(0);
+        }
         self.delivered += n as u64;
-        if !self.skipping && playback_ms > 0 && audio_ms < playback_ms + FILE_MIN_LEAD_MS {
+        let demux_cursor_ms = self.delivered / AUDIO_BYTES_PER_MS;
+        cursors
+            .demux_cursor_ms
+            .store(demux_cursor_ms, std::sync::atomic::Ordering::Relaxed);
+        let playback_ms = playback.load(Ordering::Relaxed);
+        let cooldown_elapsed = self
+            .last_skip_started
+            .is_none_or(|started| started.elapsed() >= FILE_SKIP_COOLDOWN);
+        if !self.skipping
+            && playback_ms > 0
+            && demux_cursor_ms < playback_ms + FILE_MIN_LEAD_MS
+            && cooldown_elapsed
+        {
             self.skipping = true;
-            tracing::info!(audio_ms, playback_ms, "speech recognition behind the video; jumping ahead to stay in sync");
-        } else if self.skipping && audio_ms >= playback_ms + FILE_JUMP_LEAD_MS {
+            self.last_skip_started = Some(std::time::Instant::now());
+            cursors
+                .synthetic_audio
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+            tracing::info!(
+                demux_cursor_ms,
+                playback_ms,
+                last_transcribed_pts_ms = cursors.last_transcribed_pts_ms.load(Ordering::Relaxed),
+                rendered_cue_pts_ms = cursors.rendered_cue_pts_ms.load(Ordering::Relaxed),
+                "video file audio fell behind; replacing audio with silence until the decode cursor recovers"
+            );
+        } else if self.skipping && demux_cursor_ms >= playback_ms + FILE_JUMP_LEAD_MS {
             self.skipping = false;
-            tracing::info!(audio_ms, playback_ms, "speech recognition ahead of the video again; subtitles in sync");
+            cursors
+                .synthetic_audio
+                .store(false, std::sync::atomic::Ordering::Relaxed);
+            tracing::info!(
+                demux_cursor_ms,
+                playback_ms,
+                last_transcribed_pts_ms = cursors.last_transcribed_pts_ms.load(Ordering::Relaxed),
+                rendered_cue_pts_ms = cursors.rendered_cue_pts_ms.load(Ordering::Relaxed),
+                "video file audio decode cursor advanced after a synthetic-silence skip; subtitle sync is not implied"
+            );
         }
         if self.skipping {
             out[..n].fill(0);
@@ -426,6 +492,7 @@ pub async fn start_mkv_proxy(
             audio_cues,
             false,
             None,
+            None,
         )
         .await
         {
@@ -454,6 +521,7 @@ async fn run_audio_worker(
     cue_queue: Arc<Mutex<VecDeque<MultiTrackCue>>>,
     slice_for_fast_switch: bool,
     file_playback: Option<Arc<std::sync::atomic::AtomicU64>>,
+    pipeline_cursors: Option<Arc<PipelineCursors>>,
 ) -> Result<()> {
     let file_mode = file_playback.is_some();
     let (mut socket, _) = tokio::time::timeout(AUDIO_TEE_ACCEPT_TIMEOUT, listener.accept())
@@ -526,6 +594,7 @@ async fn run_audio_worker(
     }
 
     let tracks = config.effective_tracks();
+    let pipeline_cursors_ref = pipeline_cursors.as_deref();
     let track_targets: Vec<Option<String>> = tracks.iter().map(|t| t.target_lang.clone()).collect();
     let track_names: Vec<&str> = tracks.iter().map(|t| t.name.as_str()).collect();
     let mut accumulator = SentenceAccumulator::for_delay_ms(config.delay_ms);
@@ -537,6 +606,7 @@ async fn run_audio_worker(
     let translator_task = tokio::spawn({
         let cue_queue = Arc::clone(&cue_queue);
         let file_playback = file_playback.clone();
+        let translation_cursors = pipeline_cursors.clone();
         async move {
             let mut recent_context: VecDeque<String> = VecDeque::with_capacity(3);
             // Video files: how long a translation takes lately, so the translator only starts on
@@ -571,6 +641,7 @@ async fn run_audio_worker(
                     sentence,
                     slice_for_fast_switch,
                     file_playback.as_ref(),
+                    translation_cursors.as_deref(),
                 )
                 .await;
                 let took = started.elapsed().as_millis() as u64;
@@ -586,7 +657,12 @@ async fn run_audio_worker(
     // Read ffmpeg's audio continuously from here on, so a slow Whisper never stops ffmpeg (which
     // would freeze the video as well). Speech recognition works through the queued audio instead.
     let mut socket = match file_playback {
-        Some(pb) => AudioFeed::for_file(socket, pb),
+        Some(pb) => {
+            let cursors = pipeline_cursors
+                .as_ref()
+                .context("file playback requires shared pipeline cursor tracking")?;
+            AudioFeed::for_file(socket, pb, Arc::clone(cursors))
+        }
         None => AudioFeed::spawn(socket),
     };
 
@@ -650,6 +726,7 @@ async fn run_audio_worker(
                     &seg.samples,
                     seg.start_ms,
                     seg.duration_ms,
+                    pipeline_cursors_ref,
                 )
                 .await;
                 for sentence in sentences {
@@ -678,6 +755,7 @@ async fn run_audio_worker(
                 &seg.samples,
                 seg.start_ms,
                 seg.duration_ms,
+                pipeline_cursors_ref,
             )
             .await;
             for sentence in sentences {
@@ -730,6 +808,7 @@ async fn run_audio_worker(
             &samples,
             chunk_start_ms,
             actual_dur_ms,
+            pipeline_cursors_ref,
         )
         .await;
         for sentence in sentences {
@@ -820,6 +899,7 @@ async fn transcribe_into_accumulator(
     samples: &[f32],
     start_ms: u64,
     duration_ms: u64,
+    pipeline_cursors: Option<&PipelineCursors>,
 ) -> Vec<CompletedSentence> {
     let prompt = accumulator.whisper_prompt();
     let chosen = config
@@ -835,6 +915,9 @@ async fn transcribe_into_accumulator(
         .await
     {
         Ok(out) if !out.cues.is_empty() => {
+            if let Some(cursors) = pipeline_cursors {
+                cursors.record_transcribed(start_ms, duration_ms);
+            }
             if chosen.is_none() {
                 lang_lock.observe(&out.detected_lang, pinned.is_some(), duration_ms);
             }
@@ -850,7 +933,12 @@ async fn transcribe_into_accumulator(
             }
             ready
         }
-        Ok(_) => Vec::new(),
+        Ok(_) => {
+            if let Some(cursors) = pipeline_cursors {
+                cursors.record_transcribed(start_ms, duration_ms);
+            }
+            Vec::new()
+        }
         Err(err) => {
             tracing::warn!("transcriber error on chunk at {start_ms}ms: {err:#}");
             Vec::new()
@@ -866,6 +954,7 @@ async fn translate_and_enqueue_sentence(
     sentence: CompletedSentence,
     slice_for_fast_switch: bool,
     file_playback: Option<&Arc<std::sync::atomic::AtomicU64>>,
+    pipeline_cursors: Option<&PipelineCursors>,
 ) {
     let needs_translation = track_targets.iter().any(|t| t.is_some());
     let backend = translator.map(|t| t.backend_name()).unwrap_or("none");
@@ -914,7 +1003,20 @@ async fn translate_and_enqueue_sentence(
     // being translated, drop it rather than show it late.
     if let Some(pb) = file_playback {
         if file_sentence_passed(&sentence, pb) {
-            tracing::debug!(start_ms = sentence.start_ms, "dropped a subtitle the video file already passed");
+            tracing::debug!(
+                start_ms = sentence.start_ms,
+                playback_ms = pb.load(std::sync::atomic::Ordering::Relaxed),
+                demux_cursor_ms = pipeline_cursors
+                    .map(|c| c.demux_cursor_ms.load(std::sync::atomic::Ordering::Relaxed))
+                    .unwrap_or_default(),
+                last_transcribed_pts_ms = pipeline_cursors
+                    .map(|c| c.last_transcribed_pts_ms.load(std::sync::atomic::Ordering::Relaxed))
+                    .unwrap_or_default(),
+                rendered_cue_pts_ms = pipeline_cursors
+                    .map(|c| c.rendered_cue_pts_ms.load(std::sync::atomic::Ordering::Relaxed))
+                    .unwrap_or_default(),
+                "dropped a subtitle the video file already passed"
+            );
             return;
         }
     }
@@ -1184,6 +1286,7 @@ pub async fn start_fmp4_proxy(
         _ => None,
     };
     let playback_ms = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let pipeline_cursors = Arc::new(PipelineCursors::default());
 
     let mut cmd = Command::new(&config.ffmpeg_bin);
     cmd.arg("-hide_banner")
@@ -1379,6 +1482,7 @@ pub async fn start_fmp4_proxy(
     let audio_cues = Arc::clone(&cue_queue);
     let audio_cfg = config.clone();
     let file_playback = file_audio_source.as_ref().map(|_| Arc::clone(&playback_ms));
+    let audio_cursors = Arc::clone(&pipeline_cursors);
     let audio_task = AbortOnDrop(tokio::spawn(async move {
         if let Err(err) = run_audio_worker(
             audio_listener,
@@ -1387,6 +1491,7 @@ pub async fn start_fmp4_proxy(
             audio_cues,
             true,
             file_playback,
+            Some(audio_cursors),
         )
         .await
         {
@@ -1395,8 +1500,16 @@ pub async fn start_fmp4_proxy(
     }));
 
     tokio::spawn(async move {
-        let res =
-            run_fmp4_delay_loop(stdout, &config, cue_queue, &tx, audio_task, playback_ms).await;
+        let res = run_fmp4_delay_loop(
+            stdout,
+            &config,
+            cue_queue,
+            &tx,
+            audio_task,
+            playback_ms,
+            pipeline_cursors,
+        )
+        .await;
         if let Err(err) = res {
             tracing::warn!("fMP4 pipeline ended with error: {err:#}");
             let _ = tx.send(Err(err)).await;
@@ -1415,6 +1528,7 @@ async fn run_fmp4_delay_loop(
     tx: &mpsc::Sender<Result<Bytes>>,
     mut audio_task: AbortOnDrop,
     playback_ms: Arc<std::sync::atomic::AtomicU64>,
+    pipeline_cursors: Arc<PipelineCursors>,
 ) -> Result<()> {
     let tracks = config.effective_tracks();
     let track_names: Vec<String> = tracks.iter().map(|t| t.name.clone()).collect();
@@ -1579,6 +1693,7 @@ async fn run_fmp4_delay_loop(
                 &mut track_cursors,
                 &cue_queue,
                 tx,
+                &pipeline_cursors,
             )
             .await
             {
@@ -1607,6 +1722,7 @@ async fn run_fmp4_delay_loop(
             &mut track_cursors,
             &cue_queue,
             tx,
+            &pipeline_cursors,
         )
         .await
         {
@@ -1796,6 +1912,7 @@ async fn emit_fmp4_fragment_with_cues(
     track_cursors: &mut [u64],
     cue_queue: &Arc<Mutex<VecDeque<MultiTrackCue>>>,
     tx: &mpsc::Sender<Result<Bytes>>,
+    pipeline_cursors: &PipelineCursors,
 ) -> bool {
     let mut cues = take_multi_cues_before(cue_queue, base_ts_ms, frag.ts_ms, next_ts_ms).await;
     let progress_banner = crate::models::current_on_screen_banner();
@@ -1874,6 +1991,7 @@ async fn emit_fmp4_fragment_with_cues(
         for i in 0..sub_track_ids.len() {
             let text = cue.texts.get(i).cloned().unwrap_or_default();
             let start_ms = cue.start_ms.max(track_cursors[i]);
+            let has_text = !text.is_empty();
             let single_cue = SubtitleCue {
                 start_ms,
                 duration_ms: cue.duration_ms,
@@ -1889,6 +2007,12 @@ async fn emit_fmp4_fragment_with_cues(
             *seq_num = seq_num.wrapping_add(1);
             if tx.send(Ok(Bytes::from(sub_frag))).await.is_err() {
                 return false;
+            }
+            if has_text {
+                pipeline_cursors.rendered_cue_pts_ms.fetch_max(
+                    start_ms,
+                    std::sync::atomic::Ordering::Relaxed,
+                );
             }
         }
     }
@@ -1983,6 +2107,43 @@ mod hardening_tests {
             }
         }
         assert_ne!(lock.locked.as_deref(), Some("en"), "two disagreeing checks unlock it");
+    }
+
+    #[test]
+    fn synthetic_audio_cursor_jumps_do_not_advance_asr_or_rendered_pts() {
+        let cursors = PipelineCursors::default();
+        cursors
+            .demux_cursor_ms
+            .store(4_000, std::sync::atomic::Ordering::Relaxed);
+        cursors.record_transcribed(1_500, 2_500);
+        assert_eq!(
+            cursors
+                .last_transcribed_pts_ms
+                .load(std::sync::atomic::Ordering::Relaxed),
+            4_000
+        );
+
+        cursors
+            .synthetic_audio
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        cursors
+            .demux_cursor_ms
+            .store(26_080, std::sync::atomic::Ordering::Relaxed);
+        cursors.record_transcribed(4_000, 2_000);
+        assert_eq!(
+            cursors
+                .last_transcribed_pts_ms
+                .load(std::sync::atomic::Ordering::Relaxed),
+            4_000,
+            "synthetic silence is not counted as successfully transcribed source audio"
+        );
+        assert_eq!(
+            cursors
+                .rendered_cue_pts_ms
+                .load(std::sync::atomic::Ordering::Relaxed),
+            0,
+            "a demux cursor jump does not imply a cue was emitted"
+        );
     }
 
     #[test]

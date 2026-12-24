@@ -38,8 +38,8 @@ on run
     end if
 
     -- Preferred subtitle languages (up to 3), remembered by the VLC extension.
-    set knownLangs to {"en", "de", "it", "es", "fr", "tr", "ja", "ko", "zh", "ar", "ru", "pt"}
-    set langPrompt to "Which languages should subtitles be translated into? Pick up to 3, separated by commas." & return & return & "en English · de German · it Italian · es Spanish · fr French · tr Turkish · ja Japanese · ko Korean · zh Chinese · ar Arabic · ru Russian · pt Portuguese" & return & return & "One language keeps things fastest. You can change this any time in the VLC extension."
+    set knownLangs to {"en", "de", "it", "es", "fr", "tr", "ja", "ko", "zh", "ar", "ru", "pt", "sv"}
+    set langPrompt to "Which languages should subtitles be translated into? Pick up to 3, separated by commas." & return & return & "en English · de German · it Italian · es Spanish · fr French · tr Turkish · ja Japanese · ko Korean · zh Chinese · ar Arabic · ru Russian · pt Portuguese · sv Swedish" & return & return & "One language keeps things fastest. You can change this any time in the VLC extension."
     set langAnswer to "en,tr,es"
     repeat
         set langDialog to display dialog langPrompt default answer langAnswer buttons {"Cancel", "Continue"} default button "Continue" with title "Subtitle Languages"

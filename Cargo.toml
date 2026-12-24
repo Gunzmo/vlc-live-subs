@@ -8,6 +8,7 @@ description = "Cross-platform VLC AI Live Subtitles extension & on-demand delay-
 [features]
 default = []
 vulkan = ["whisper-rs/vulkan"]
+rocm = ["whisper-rs/hipblas"]
 cuda = ["whisper-rs/cuda", "ct2rs/cuda"]
 
 [dependencies]

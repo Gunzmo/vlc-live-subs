@@ -49,7 +49,7 @@ Filename: "{app}\vlc-live-subs.exe"; Parameters: "--uninstall"; Flags: runhidden
 
 [Code]
 const
-  KnownLangs = ',en,de,it,es,fr,tr,ja,ko,zh,ar,ru,pt,';
+  KnownLangs = ',en,de,it,es,fr,tr,ja,ko,zh,ar,ru,pt,sv,';
 var
   LangPage: TInputQueryWizardPage;
 
@@ -59,9 +59,9 @@ begin
     'Subtitle languages',
     'Which languages should subtitles be translated into?',
     'Pick up to 3, separated by commas. One language keeps things fastest; you can change this any time in the VLC extension.'#13#10#13#10 +
-    'en English, de German, it Italian, es Spanish, fr French, tr Turkish, ja Japanese, ko Korean, zh Chinese, ar Arabic, ru Russian, pt Portuguese');
+    'en English, de German, it Italian, es Spanish, fr French, tr Turkish, ja Japanese, ko Korean, zh Chinese, ar Arabic, ru Russian, pt Portuguese, sv Swedish');
   LangPage.Add('Languages:', False);
-  LangPage.Values[0] := 'en,tr,es';
+  LangPage.Values[0] := 'en,tr,sv';
 end;
 
 { Returns the codes as "en,tr,es", or '' when the entry is not 1 to 3 known codes. }

@@ -88,6 +88,7 @@ Type the language codes separated by commas, for example `en,tr,es`:
 | `de` | German | `tr` | Turkish | `ar` | Arabic |
 | `it` | Italian | `ja` | Japanese | `ru` | Russian |
 | `es` | Spanish | `ko` | Korean | `pt` | Portuguese |
+| `sv` | Swedish | | | | |
 
 The extension starts with these languages. Run setup again at any time to change them, or give them directly: `vlc-live-subs --install --subtitle-langs en,tr`.
 
@@ -170,5 +171,18 @@ Live AI Subtitles also works with video files on your computer:
 | Wrong language recognised | Set **Spoken Audio Language** instead of Auto-detect. |
 | Video stutters | Close other heavy apps, use fewer languages, or switch to NLLB-200. |
 | Remove everything | Mac and Linux: `vlc-live-subs --uninstall`. Windows: Settings → Apps → VLC Live AI Subtitles → Uninstall. |
+
+### Linux with an AMD GPU
+
+The packaged/default binary runs Whisper on CPU. To build Whisper with ROCm on Linux, install the
+ROCm development libraries and build with the hipBLAS feature. For an RX 6600:
+
+```bash
+AMDGPU_TARGETS=gfx1032 cargo build --release --features rocm
+```
+
+Use that built binary for the service. On Linux ROCm builds, Whisper can share the AMD GPU with
+the wgpu LLM; other discrete-GPU configurations still give the GPU to one model at a time. ROCm
+support is Linux-only; the ROCm runtime libraries must also be available when the binary runs.
 
 Questions or problems: [open an issue on GitHub](https://github.com/erdemozkan/vlc-live-subs/issues).

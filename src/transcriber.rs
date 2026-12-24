@@ -206,6 +206,19 @@ impl WhisperRsTranscriber {
         let threads = std::thread::available_parallelism()
             .map(|n| n.get().clamp(2, 4) as i32)
             .unwrap_or(4);
+        let backend = if !use_gpu {
+            "CPU"
+        } else if cfg!(feature = "rocm") {
+            "ROCm/HIP"
+        } else if cfg!(feature = "vulkan") {
+            "Vulkan"
+        } else if cfg!(feature = "cuda") {
+            "CUDA"
+        } else if cfg!(target_os = "macos") {
+            "Metal"
+        } else {
+            "GPU requested, but this build has no Whisper GPU backend"
+        };
 
         let lang = language.filter(|l| !l.is_empty() && l != "auto");
 
@@ -215,6 +228,7 @@ impl WhisperRsTranscriber {
             language = ?lang.as_deref().unwrap_or("auto"),
             translate,
             use_gpu,
+            backend,
             threads,
             "loaded in-process Whisper model"
         );
@@ -239,7 +253,9 @@ impl Transcriber for WhisperRsTranscriber {
         src_lang: Option<&'a str>,
         initial_prompt: Option<&'a str>,
     ) -> BoxFuture<'a, Result<TranscribeOutput>> {
+        let copy_started = Instant::now();
         let pcm = pcm_16k.to_vec();
+        let pcm_copy_ms = copy_started.elapsed().as_millis();
         let states = Arc::clone(&self.states);
         let language = src_lang
             .filter(|l| !l.is_empty() && !l.eq_ignore_ascii_case("auto"))
@@ -261,9 +277,14 @@ impl Transcriber for WhisperRsTranscriber {
                 });
             }
 
+            let blocking_queued_at = Instant::now();
             tokio::task::spawn_blocking(move || {
-                let t0 = Instant::now();
+                let blocking_started = Instant::now();
+                let queue_wait_ms = blocking_queued_at.elapsed().as_millis();
+                let state_wait_started = Instant::now();
                 let mut guard = states.take()?;
+                let state_wait_ms = state_wait_started.elapsed().as_millis();
+                let infer_started = Instant::now();
 
                 let mut params = FullParams::new(SamplingStrategy::Greedy { best_of: 1 });
                 params.set_n_threads(threads);
@@ -295,6 +316,8 @@ impl Transcriber for WhisperRsTranscriber {
                 guard
                     .full(params, &pcm)
                     .context("whisper.cpp full() inference failed")?;
+                let infer_ms = infer_started.elapsed().as_millis();
+                let rtf = infer_ms as f64 / chunk_duration_ms.max(1) as f64;
 
                 let detected_lang = if let Some(ref pinned) = language {
                     pinned.clone()
@@ -315,6 +338,13 @@ impl Transcriber for WhisperRsTranscriber {
                     let raw_text = seg.to_str_lossy().unwrap_or_default();
                     let cleaned = clean_whisper_text(&raw_text);
                     if cleaned.is_empty() {
+                        continue;
+                    }
+                    if is_music_only_caption(&cleaned) {
+                        tracing::debug!(
+                            text = %cleaned,
+                            "discarded music-only Whisper hallucination"
+                        );
                         continue;
                     }
 
@@ -371,7 +401,12 @@ impl Transcriber for WhisperRsTranscriber {
                 tracing::info!(
                     chunk_start_ms,
                     lang = %detected_lang,
-                    infer_ms = t0.elapsed().as_millis(),
+                    pcm_copy_ms,
+                    queue_wait_ms,
+                    state_wait_ms,
+                    infer_ms,
+                    rtf,
+                    total_infer_ms = blocking_started.elapsed().as_millis(),
                     cues = cues.len(),
                     "transcribed audio chunk"
                 );
@@ -403,6 +438,11 @@ fn clean_whisper_text(raw: &str) -> String {
         .join(" ")
 }
 
+fn is_music_only_caption(text: &str) -> bool {
+    let normalized = normalize_for_dedup(text);
+    !normalized.is_empty() && normalized.split_whitespace().all(|word| word == "music")
+}
+
 fn rms_db(samples: &[f32]) -> f32 {
     if samples.is_empty() {
         return -100.0;
@@ -431,4 +471,17 @@ fn format_mm_ss(ms: u64) -> String {
     let mins = total_secs / 60;
     let secs = total_secs % 60;
     format!("{mins:02}:{secs:02}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_music_only_caption;
+
+    #[test]
+    fn suppresses_only_music_word_hallucinations() {
+        assert!(is_music_only_caption("Music"));
+        assert!(is_music_only_caption("MUSIC, music!"));
+        assert!(!is_music_only_caption("I love listening to music."));
+        assert!(!is_music_only_caption("Music can bring people together."));
+    }
 }

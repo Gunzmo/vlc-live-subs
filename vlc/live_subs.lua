@@ -54,6 +54,7 @@ local SRC_LANGS = {
     { id = 11, code = "ar",   label = "Arabic (ar)" },
     { id = 12, code = "ru",   label = "Russian (ru)" },
     { id = 13, code = "pt",   label = "Portuguese (pt)" },
+    { id = 14, code = "sv",   label = "Swedish (sv)" },
 }
 
 function descriptor()
@@ -203,13 +204,13 @@ function activate()
     dlg = vlc.dialog("Live AI Subtitles")
     local saved = load_settings()
     last_health = fetch_service_health(saved.proxy or "http://127.0.0.1:8787")
-    -- Languages: last used here, else the ones picked during setup, else en,tr,es.
+    -- Languages: last used here, else the ones picked during setup, else en,tr,sv.
     local start_langs = saved.langs
     if not start_langs or start_langs == "" then
         if last_health.preferred_langs and last_health.preferred_langs ~= "" then
             start_langs = "orig," .. last_health.preferred_langs
         else
-            start_langs = "orig,en,tr,es"
+            start_langs = "orig,en,tr,sv"
         end
     end
 
@@ -276,12 +277,12 @@ function start_proxy()
     local eng_item = lookup_item(ENGINES, dd_engine:get_value())
     local langs, lang_count = clean_langs(input_langs:get_text())
     if langs == "" then
-        langs = "orig,en,tr,es"
+        langs = "orig,en,tr,sv"
         lang_count = 3
     end
     if lang_count > MAX_LANGS then
         lbl_status:set_text(string.format(
-            "Please pick at most %d translated languages (you have %d), e.g. orig,en,tr,es. More would fall behind the speech.",
+            "Please pick at most %d translated languages (you have %d), e.g. orig,en,tr,sv. More would fall behind the speech.",
             MAX_LANGS, lang_count
         ))
         return

@@ -67,9 +67,10 @@ pub const SUBTITLE_LANG_CHOICES: &[(&str, &str)] = &[
     ("ar", "Arabic"),
     ("ru", "Russian"),
     ("pt", "Portuguese"),
+    ("sv", "Swedish"),
 ];
 
-pub const DEFAULT_PREFERRED_LANGS: &str = "en,tr,es";
+pub const DEFAULT_PREFERRED_LANGS: &str = "en,tr,sv";
 
 /// Turns "EN, tr es" into "en,tr,es": 1 to 3 known languages, no repeats (`orig` is implied).
 pub fn normalize_preferred_langs(spec: &str) -> Result<String> {
@@ -1100,6 +1101,11 @@ mod tests {
     fn preferred_languages_are_validated_and_capped_at_three() {
         assert_eq!(normalize_preferred_langs("EN, tr es").unwrap(), "en,tr,es");
         assert_eq!(normalize_preferred_langs("orig,turkish,tr").unwrap(), "tr");
+        assert_eq!(normalize_preferred_langs("sv, swedish").unwrap(), "sv");
+        assert!(
+            normalize_preferred_langs(DEFAULT_PREFERRED_LANGS).is_ok(),
+            "DEFAULT_PREFERRED_LANGS must be valid and within MAX_SUBTITLE_LANGS"
+        );
         assert!(normalize_preferred_langs("en,tr,es,de").is_err(), "more than 3");
         assert!(normalize_preferred_langs("en,xx").is_err(), "unknown code");
         assert!(normalize_preferred_langs(" , ").is_err(), "none");
@@ -1154,6 +1160,7 @@ mod tests {
         assert!(lua.contains("function activate()"));
         assert!(lua.contains("llm_model="));
         assert!(lua.contains("/health"));
+        assert!(lua.contains("\"sv\""));
     }
 
     #[test]

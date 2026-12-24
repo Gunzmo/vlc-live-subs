@@ -98,6 +98,20 @@ cargo build --release
 ./target/release/vlc-live-subs --install
 ```
 
+#### Linux: build Whisper with ROCm
+
+The default build uses CPU Whisper. On Linux with the ROCm development stack installed, enable
+Whisper's hipBLAS backend when building. For an AMD Radeon RX 6600 (`gfx1032`):
+
+```bash
+AMDGPU_TARGETS=gfx1032 cargo build --release --features rocm
+```
+
+Use the resulting `target/release/vlc-live-subs` binary in place of the default build. With this
+ROCm build, Whisper can share the AMD GPU with the wgpu LLM; other discrete-GPU configurations
+still give the GPU to one model at a time. This feature is Linux-only and requires ROCm/hipBLAS
+libraries at build and runtime.
+
 ### 2. Build Publishable OS Installers
 
 - **macOS `.dmg` (`Install VLC Live Subtitles.app` + Uninstaller):**
